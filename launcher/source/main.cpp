@@ -565,6 +565,7 @@ static const Choice C_stylusMode[] = { {"Off","off"},
                                        {"Right stick","stick"},
                                        {"Motion controls","motion"} };
 static const Choice C_gridColumns[] = { {"3","3"}, {"4","4"}, {"5","5"}, {"6","6"}, {"7","7"}, {"8","8"} };
+static const Choice C_coverAspect[] = { {"Square (1:1)","square"}, {"Portrait (2:3)","portrait"} };
 static const Choice C_gridRows[] = { {"1","1"}, {"2","2"}, {"3","3"} };
 static const Choice C_uiLanguage[] = { {"System","system"}, {"English","en"}, {"Français","fr"},
                                        {"Deutsch","de"}, {"Español","es"}, {"Italiano","it"},
@@ -693,6 +694,7 @@ static const Opt S_launcher[] = {
   O_CHOICE("Launcher rotation", "Wrapper/LauncherRotation", C_rotation,       "0"),
   O_CHOICE("Games per row",     "Wrapper/GridColumns",    C_gridColumns,   "6"),
   O_CHOICE("Rows per page",     "Wrapper/GridRows",       C_gridRows,      "2"),
+  O_CHOICE("Cover aspect ratio", "Wrapper/CoverAspect", C_coverAspect, "square"),
   O_CHOICE("Show game titles",  "Wrapper/ShowGameTitles", C_bool,          "true"),
   O_CHOICE("Show region flags", "Wrapper/ShowRegionFlags", C_bool,         "true"),
   O_CHOICE("Show custom settings badges", "Wrapper/ShowCustomSettingsBadges", C_bool, "true"),
@@ -866,6 +868,8 @@ static const SettingHelpEntry SETTING_HELP[] = {
    "Sets how many game covers are displayed across each library row. More columns make each cover smaller."},
   {"Wrapper/GridRows", "Library layout",
    "Sets how many rows of game covers are shown on each library page. More rows make each cover smaller."},
+  {"Wrapper/CoverAspect", "Library layout",
+   "Sets the shape of the cover cards in the game library."},
   {"Wrapper/ShowGameTitles", "Library layout",
    "Shows or hides game names below their covers in the library."},
   {"Wrapper/ShowRegionFlags", "Library layout",
@@ -1034,6 +1038,7 @@ static void presentUi() {
 }
 
 static bool g_uiAnimations = true;
+static bool g_squareCovers = true;
 static bool g_showGameTitles = true;
 static bool g_showRegionFlags = true;
 static bool g_showCustomSettingsBadges = true;
@@ -1192,6 +1197,7 @@ static void clearTextCaches() {
 
 static void applyLauncherAppearance() {
   g_uiAnimations = strcmp(storeGet(g_global, "Wrapper/UiAnimations", "true"), "false") != 0;
+  g_squareCovers = strcmp(storeGet(g_global, "Wrapper/CoverAspect", "square"), "portrait") != 0;
   g_showGameTitles = strcmp(storeGet(g_global, "Wrapper/ShowGameTitles", "true"), "false") != 0;
   g_showRegionFlags = strcmp(storeGet(g_global, "Wrapper/ShowRegionFlags", "true"), "false") != 0;
   g_showCustomSettingsBadges =
@@ -2298,7 +2304,7 @@ static bool launcherOnlyWrapperKey(const std::string &key) {
   static const char *keys[]={
     "Wrapper/GameDir","Wrapper/SteamGridDBKey","Wrapper/UiSounds",
     "Wrapper/Theme","Wrapper/Language","Wrapper/LauncherRotation",
-    "Wrapper/GridColumns","Wrapper/GridRows","Wrapper/ShowGameTitles",
+    "Wrapper/GridColumns","Wrapper/GridRows","Wrapper/CoverAspect","Wrapper/ShowGameTitles",
     "Wrapper/ShowRegionFlags","Wrapper/ShowCustomSettingsBadges",
     "Wrapper/UiAnimations","Wrapper/CheckUpdatesAtBoot",
     "Wrapper/InstalledReleaseTag","Wrapper/SortMode","Wrapper/PlaySeq"
@@ -3355,7 +3361,7 @@ static void drawClassicBackground(){
 }
 
 static void drawGameArtwork(const Game &game,int x,int y,int width,int height,
-                            Uint8 alpha,Uint8 shade) {
+                            Uint8 alpha,Uint8 shade,bool preserveAspect=false) {
   if(!game.cover)return;
   SDL_SetTextureAlphaMod(game.cover,alpha);
   SDL_SetTextureColorMod(game.cover,shade,shade,shade);
@@ -3365,6 +3371,13 @@ static void drawGameArtwork(const Game &game,int x,int y,int width,int height,
     const int padding=std::clamp(width/10,6,18);
     const int size=std::max(1,std::min(width-padding*2,height-padding*2));
     destination={x+(width-size)/2,y+(height-size)/2,size,size};
+  }
+  else if(preserveAspect){
+    int sourceWidth=0,sourceHeight=0;
+    if(SDL_QueryTexture(game.cover,nullptr,nullptr,&sourceWidth,&sourceHeight)==0&&sourceWidth>0&&sourceHeight>0){
+      fillRect(x,y,width,height,COL_CARD);
+      destination=fitArtworkRect(sourceWidth,sourceHeight,destination);
+    }
   }
   SDL_RenderCopy(g_ren,game.cover,nullptr,&destination);
 }
@@ -7305,13 +7318,72 @@ static void importCoverFromFile(Game &g){
   modalMessage(LauncherLocalization::Translate("Cover import failed").data(),lines);
 }
 
+static const char *libretroBoxart(const std::string &code) {
+  static constexpr struct { const char *code; const char *file; } index[] = {
+#include "libretro_nds_artwork.inc"
+  };
+  const auto match=std::lower_bound(std::begin(index),std::end(index),code,
+      [](const auto &entry,const std::string &key){return entry.code<key;});
+  return match!=std::end(index)&&code==match->code?match->file:nullptr;
+}
+
+static void downloadLibretroCovers(Game *selected) {
+  struct Job { std::string key,path; const char *file; };
+  std::vector<Job> jobs;
+  size_t unmatched=0;
+  for(const auto &game:g_games){
+    if(selected&&selected!=&game)continue;
+    if(regularFileExists(existingCoverPath(game)))continue;
+    const char *file=libretroBoxart(game.gameCode);
+    if(file)jobs.push_back({game.key,coverPath(game),file});
+    else ++unmatched;
+  }
+  if(jobs.empty()){
+    toast(tr(unmatched?"No matching Libretro cover":"No missing covers"));
+    return;
+  }
+  mkdir(COVERS_DIR,0777);
+  std::atomic_bool cancel{false};
+  std::vector<std::string> saved;
+  size_t failed=0;
+  runBusyTask("Downloading Libretro covers",std::to_string(jobs.size()),[&]{
+    const std::string base="https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Nintendo_DS/master/Named_Boxarts/";
+    for(const auto &job:jobs){
+      if(cancel.load())break;
+      if(!recoverAtomicFile(job.path)){++failed;continue;}
+      if(regularFileExists(job.path))continue;
+      const std::string temporary=job.path+".libretro";
+      if(griddb_download_image(base+job.file,temporary,&cancel)==GRIDDB_OK){
+        using Rw=std::unique_ptr<SDL_RWops,decltype(&SDL_RWclose)>;
+        using Surface=std::unique_ptr<SDL_Surface,decltype(&SDL_FreeSurface)>;
+        Rw file{SDL_RWFromFile(temporary.c_str(),"rb"),SDL_RWclose};
+        Surface image{file&&IMG_isPNG(file.get())?IMG_LoadPNG_RW(file.get()):nullptr,SDL_FreeSurface};
+        file.reset();
+        if(image&&image->w>0&&image->h>0&&!cancel.load()&&replaceAtomic(job.path,temporary)){
+          saved.push_back(job.key);
+          continue;
+        }
+      }
+      remove(temporary.c_str());
+      if(!cancel.load())++failed;
+    }
+  },&cancel);
+  for(const auto &key:saved)if(Game *game=findGameByKey(key))reloadCover(*game);
+  if(!saved.empty())fsdevCommitDevice("sdmc");
+  modalMessage(tr("Libretro covers"),{
+    std::string(tr("Downloaded"))+": "+std::to_string(saved.size()),
+    std::string(tr("No match"))+": "+std::to_string(unmatched),
+    std::string(tr("Failed"))+": "+std::to_string(failed)});
+}
+
 static void coverSettings(Game &g){
   int selection=0;const GameDetailLayout layout=gameDetailLayout();
-  const int gap=20,cardHeight=(layout.content.h-gap)/2;
-  const SDL_Rect cards[2]={{layout.content.x,layout.content.y,layout.content.w,cardHeight},
-    {layout.content.x,layout.content.y+cardHeight+gap,layout.content.w,cardHeight}};
-  const char *titles[2]={"Download from SteamGridDB","Import cover from file"};const char *kinds[2]={"Online artwork","Local image"};
-  const char *descriptions[2]={"Choose a game cover, then select optional background artwork for the Classic theme.","Choose a PNG, JPEG, WebP or BMP image from SD, USB or SMB storage. It is validated and saved safely as PNG."};
+  const int gap=12,cardHeight=(layout.content.h-3*gap)/4;
+  SDL_Rect cards[4];
+  for(int index=0;index<4;++index)
+    cards[index]={layout.content.x,layout.content.y+index*(cardHeight+gap),layout.content.w,cardHeight};
+  const char *titles[]={"Download from SteamGridDB","Import cover from file",
+    "Download from Libretro","Fill missing covers from Libretro"};
   const auto inside=[](const SDL_Rect&r,int x,int y){return x>=r.x&&x<r.x+r.w&&y>=r.y&&y<r.y+r.h;};
   const auto removeCustom=[&]{const std::string path=existingCoverPath(g);if(!regularFileExists(path)||!confirmBox(LauncherLocalization::Translate("Remove custom cover?").data(),{std::string(LauncherLocalization::Translate("The downloaded or imported cover will be deleted.")),std::string(LauncherLocalization::Translate("The launcher will use the game's embedded artwork when available."))}))return;
     if(remove(path.c_str())!=0&&errno!=ENOENT)modalMessage(LauncherLocalization::Translate("Cover removal failed").data(),{strerror(errno)});else{if(path!=coverPath(g))remove(coverPath(g).c_str());fsdevCommitDevice("sdmc");reloadCover(g);toast(LauncherLocalization::Translate("Custom cover removed").data());}};
@@ -7322,32 +7394,32 @@ static void coverSettings(Game &g){
     const auto drawPage = [&] {
       clearUiBackground();drawHeader(LauncherLocalization::Translate("Cover settings").data(),g.title.c_str());
       drawGamePreview(g,layout.preview);
-      for(int index=0;index<2;index++){
+      for(int index=0;index<4;index++){
         const SDL_Rect &card=cards[index];const bool current=index==selection;
         // Selection is the panel's own rim, matching the artwork preview beside it.
         if(current)roundedPanel(card.x,card.y,card.w,card.h,COL_PANEL,COL_SEL);
         else glassPanel(card.x,card.y,card.w,card.h);
         if(current)drawRowHighlight(card.x+8,card.y+8,card.w-16,card.h-16);
         const int x=card.x+28,width=card.w-56;
-        drawText(g_font_sm,x,card.y+24,LauncherLocalization::Translate(kinds[index]).data(),COL_HI);
         const std::string title(LauncherLocalization::Translate(titles[index]));
-        drawScrollTextL(g_font,x,card.y+62,width,title.c_str(),current?COL_VAL:COL_TXT);
-        drawWrapped(g_font_sm,x,card.y+112,width,fontHeight(g_font_sm)+7,
-          std::max(1,(card.h-132)/(fontHeight(g_font_sm)+7)),
-          LauncherLocalization::Translate(descriptions[index]).data(),COL_DIM);
+        drawScrollTextL(g_font,x,card.y+(card.h-fontHeight(g_font))/2,width,title.c_str(),current?COL_VAL:COL_TXT);
       }
       if(hasCustom){FootItem footer[]={{"A","Choose",FA_NONE},{"Y","Remove custom cover",FA_NONE},{"B","Back",FA_NONE}};drawFooterHints(footer,3,SH-26);}else{FootItem footer[]={{"A","Choose",FA_NONE},{"B","Back",FA_NONE}};drawFooterHints(footer,2,SH-26);}
       drawFadeIn();
     };
     SDL_Event event;navRepeat();
     while(pollUiEvent(event)){pumpStick(event);int tx=0,ty=0;TouchKind touch=touchFeed(event,&tx,&ty);bool choose=false;
-      if(touch==TOUCH_TAP){if(inside(cards[0],tx,ty)){selection=0;choose=true;}else if(inside(cards[1],tx,ty)){selection=1;choose=true;}else if(ty>=SH-40)return;}
-      if(event.type==SDL_CONTROLLERBUTTONDOWN){if(event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_LEFT||event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_UP)selection=0;
-        else if(event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_RIGHT||event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_DOWN)selection=1;
+      if(touch==TOUCH_TAP){
+        for(int index=0;index<4;++index)if(inside(cards[index],tx,ty)){selection=index;choose=true;break;}
+        if(!choose&&ty>=SH-40)return;
+      }
+      if(event.type==SDL_CONTROLLERBUTTONDOWN){
+        if(event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_LEFT||event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_UP)selection=(selection+3)%4;
+        else if(event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_RIGHT||event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_DOWN)selection=(selection+1)%4;
         else if(event.cbutton.button==BTN_CONFIRM)choose=true;
         else if(event.cbutton.button==SDL_CONTROLLER_BUTTON_X&&hasCustom){removeCustom();hasCustom=regularFileExists(existingCoverPath(g));beginScreenFx();}
         else if(event.cbutton.button==BTN_CANCEL)return;}
-      if(choose){if(selection==0)downloadCover(g,{cards[0],drawPage});else importCoverFromFile(g);hasCustom=regularFileExists(existingCoverPath(g));beginScreenFx();}}
+      if(choose){if(selection==0)downloadCover(g,{cards[0],drawPage});else if(selection==1)importCoverFromFile(g);else downloadLibretroCovers(selection==2?&g:nullptr);hasCustom=regularFileExists(existingCoverPath(g));beginScreenFx();}}
     drawPage();
     presentUi();
     waitForNextUiFrame();
@@ -8083,8 +8155,8 @@ static GLay gridLayout(){
       const int width=(SW-2*margin-(columns-1)*g.gapx)/columns;
       const int height=(availableHeight-(rows-1)*g.gapy-rows*caption)/rows;
       if(width<48||height<72) continue;
-      const int coverHeight=std::min(height,width*3/2);
-      const int coverWidth=coverHeight*2/3;
+      const int coverHeight=std::min(height,g_squareCovers?width:width*3/2);
+      const int coverWidth=g_squareCovers?coverHeight:coverHeight*2/3;
       const long long area=(long long)coverWidth*coverHeight;
       if(area>bestArea){ bestArea=area; bestColumns=columns; bestRows=rows; }
     }
@@ -8096,11 +8168,11 @@ static GLay gridLayout(){
   int maxCoverH=(availH-(g.rows-1)*g.gapy-g.rows*caption)/g.rows;
   if(maxCoverH<72) maxCoverH=72;
   int margin = g_launcherPortrait?32:40;
-  int autoWidth=maxCoverH*2/3;
+  int autoWidth=g_squareCovers?maxCoverH:maxCoverH*2/3;
   int maxCoverW=(SW-2*margin-(g.cols-1)*g.gapx)/g.cols;
   g.cw=std::max(48,std::min(autoWidth,maxCoverW));
-  g.chh=std::min(maxCoverH,g.cw*3/2);
-  g.cw=g.chh*2/3;
+  g.chh=std::min(maxCoverH,g_squareCovers?g.cw:g.cw*3/2);
+  g.cw=g_squareCovers?g.chh:g.chh*2/3;
   int gridW = g.cols*g.cw + (g.cols-1)*g.gapx;
   g.x0 = (SW - gridW)/2;
   int gridH=g.rows*(g.chh+caption)+(g.rows-1)*g.gapy;
@@ -8222,7 +8294,7 @@ static void drawLibraryCover(Game &game,const SDL_Rect &rect,bool selected){
   if(game.cover){
     const Uint32 elapsed=SDL_GetTicks()-game.coverAt;
     const Uint8 opacity=!g_uiAnimations?255:elapsed<180?(Uint8)(255*elapsed/180):255;
-    drawGameArtwork(game,x,y,w,h,opacity,selected?255:225);
+    drawGameArtwork(game,x,y,w,h,opacity,selected?255:225,g_squareCovers);
   } else {
     fillRect(x,y,w,h,COL_CARD);
     drawTextC(g_font_sm,x+w/2,y+h/2-8,fittedText(g_font_sm,tr("NO COVER"),w-12).c_str(),COL_DIM);
