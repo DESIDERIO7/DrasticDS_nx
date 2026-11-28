@@ -16,8 +16,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install launcher dependencies
         run: |
-          dkp-pacman -Syu --noconfirm
-          dkp-pacman -S --needed --noconfirm switch-sdl2 switch-sdl2_ttf switch-sdl2_image switch-curl switch-ntfs-3g switch-cmake switch-libjpeg-turbo switch-mesa
           apt-get update
           apt-get install -y cmake ninja-build git make
       - name: Compile launcher
